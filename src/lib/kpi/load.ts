@@ -21,6 +21,7 @@ async function fetchAll<T>(build: (from: number, to: number) => PromiseLike<{ da
 type ItemRow = {
   id: string; sku: string; status: ItemStatus; title: string | null; size_label: string | null; list_price_cents: number | null;
   received_at: string | null; listed_at: string | null; sold_at: string | null; brand_id: string | null; category_id: string | null; batch_id: string;
+  condition: string | null;
 };
 type EcoRow = { item_id: string; is_sold: boolean; revenue_cents: number | string; gross_profit_cents: number | string; cost_cents: number | string };
 type BatchRow = { id: string; code: string; kind: string | null; purchased_at: string | null; supplier_id: string | null };
@@ -33,7 +34,7 @@ export async function loadKpi(supabase: SupabaseClient, now = Date.now()): Promi
   const since90 = new Date(now - 95 * 86_400_000).toISOString().slice(0, 10);
   const [items, eco, batches, lines, suppliers, brands, categories, orders, orderLines, expenses] = await Promise.all([
     fetchAll<ItemRow>((a, b) => supabase.from("items")
-      .select("id, sku, status, title, size_label, list_price_cents, received_at, listed_at, sold_at, brand_id, category_id, batch_id")
+      .select("id, sku, status, title, size_label, list_price_cents, received_at, listed_at, sold_at, brand_id, category_id, batch_id, condition")
       .is("deleted_at", null).order("id").range(a, b)),
     fetchAll<EcoRow>((a, b) => supabase.from("v_item_economics")
       .select("item_id, is_sold, revenue_cents, gross_profit_cents, cost_cents").order("item_id").range(a, b)),
@@ -63,7 +64,7 @@ export async function loadKpi(supabase: SupabaseClient, now = Date.now()): Promi
     items: items.map((i) => {
       const e = ecoBy.get(i.id), b = batchBy.get(i.batch_id);
       return {
-        id: i.id, sku: i.sku, status: i.status, title: i.title, sizeLabel: i.size_label,
+        id: i.id, sku: i.sku, status: i.status, title: i.title, sizeLabel: i.size_label, condition: i.condition,
         brand: i.brand_id ? brandName.get(i.brand_id) ?? null : null, category: i.category_id ? categoryName.get(i.category_id) ?? null : null,
         listPrice: i.list_price_cents == null ? null : Number(i.list_price_cents),
         receivedAt: i.received_at, listedAt: i.listed_at, soldAt: i.sold_at,

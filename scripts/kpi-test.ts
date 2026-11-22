@@ -6,6 +6,7 @@ import { designerOf, familyOf, sizeOf, estimatedCost, costUsed } from "../src/li
 import { advisePrice, buildGuide, type SoldRow } from "../src/lib/kpi/price-guide";
 import { bundlePrice, proposeBundles } from "../src/lib/kpi/bundles";
 import { kpiSignals } from "../src/lib/kpi/signals";
+import { calibrate, curves, fitOdds, liveOdds, oddsOf, oddsRows, paceFactor, priceFor, stockForecast } from "../src/lib/kpi/sell-odds";
 import {
   aging, buyers, byDesigner, byFamily, cashCycle, dataQuality, enrich, judgeLot, pace, perHour, sizes, suppliers, unbrandedByFamily,
   type KpiItem, type KpiOrder,
@@ -388,6 +389,109 @@ test("signaux : rien à dire quand tout va bien", () => {
   const s = kpiSignals({ families: byFamily(rows, { now: NOW, periodDays: 365 }), pace: pace(rows, NOW), aging: aging(rows, NOW),
     sizes: sizes(rows, NOW), quality: dataQuality(rows, [], [], NOW), bundles: { count: 0, pieces: 0, revenue: 0 } });
   assert.deepEqual(s.map((a) => a.id), []);
+});
+
+// ───────────────────────────────────────────── chances de vente
+// Simulated shop: Harris sell at 5 % a day, coats at 1.5 % a day, a piece 10 % dearer than usual sells 2× less fast
+// per unit of log-price (true price effect −2), listings spread over 150 days, the unsold still online at NOW.
+function sim(n = 1200, seed = 7) {
+  let a = seed;
+  const rnd = () => { a |= 0; a = (a + 0x6d2b79f5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+  const rows: KpiItem[] = [];
+  for (let k = 0; k < n; k++) {
+    const coat = k % 3 === 0, suit = k % 150 === 1;
+    const ref = coat ? 8000 : 4000, rate = suit ? 0.03 : coat ? 0.015 : 0.05;
+    const ratio = 0.7 + rnd() * 0.7, price = Math.round(ref * ratio);
+    const listedAgo = rnd() * 150, dur = -Math.log(1 - rnd()) / (rate * Math.exp(-2 * Math.log(ratio)));
+    const sold = dur < listedAgo;
+    rows.push(item({
+      title: suit ? "Costume 3 pièces laine" : coat ? "Manteau long laine camel" : "Blazer Harris Tweed chevrons", sizeLabel: k % 2 ? "L" : "M",
+      status: sold ? "completed" : "listed", isSold: sold, listPrice: price, revenue: sold ? ref : 0,
+      listedAt: daysAgo(listedAgo), soldAt: sold ? daysAgo(listedAgo - dur) : null,
+    }));
+  }
+  return enrich(rows);
+}
+
+test("chances de vente : courbes par type, effet du prix, pièces encore en ligne comptées", () => {
+  const items = sim();
+  const rows = oddsRows(items);
+  const m = fitOdds(rows, items, NOW)!;
+  const bp = m.beta[m.features.findIndex((f) => f.key === "price")];
+  assert.ok(Math.abs(bp + 2) < 0.4, `effet du prix ${bp}`);
+  const c = curves(m, true);
+  const harris = c.find((x) => x.stratum === "Blazer Harris Tweed")!, coat = c.find((x) => x.stratum === "Manteau")!;
+  assert.ok(Math.abs(harris.at[14].p - (1 - Math.exp(-0.05 * 14))) < 0.07, `Harris 14 j ${harris.at[14].p}`);
+  assert.ok(Math.abs(coat.at[30].p - (1 - Math.exp(-0.015 * 30))) < 0.08, `manteau 30 j ${coat.at[30].p}`);
+  // a type with too few sales shares the curve of the others, with a weak confidence
+  const suit = oddsOf(m, { family: "costume", size: null, condition: null, price: 4000, cold: true }, 0, 30)!;
+  assert.equal(suit.stratum, "Autres types (regroupés)");
+  assert.equal(suit.confidence, "faible");
+  // counting only the sold pieces would make Harris look much faster: the model does not
+  const soldOnly = fitOdds(rows.filter((r) => r.soldAt), items, NOW)!;
+  const naive = oddsOf(soldOnly, { family: "harris", size: null, condition: null, price: 4000, cold: true }, 0, 14)!.p;
+  assert.ok(naive > harris.at[14].p + 0.1, `${naive} vs ${harris.at[14].p}`);
+});
+
+test("chances de vente : une pièce déjà ancienne, une baisse de prix, au-delà du recul", () => {
+  const items = sim();
+  const m = fitOdds(oddsRows(items), items, NOW)!;
+  const x = { family: "harris" as const, size: null, condition: null, price: 4000, cold: true };
+  // the Harris of the simulation have no memory: 30 days online changes nothing to the next 14 days
+  assert.ok(Math.abs(oddsOf(m, x, 30, 14)!.p - oddsOf(m, x, 0, 14)!.p) < 0.1);
+  // cheaper sells faster; the price that brings a dear piece to 50 % within 60 days really does
+  const dear = { ...x, family: "manteau" as const, price: 11000 };
+  const p0 = oddsOf(m, dear, 20, 60)!.p;
+  const target = priceFor(m, dear, 20, 60, 0.5)!;
+  assert.ok(target < 11000 && target > 5500, `prix ${target}`);
+  assert.ok(Math.abs(oddsOf(m, { ...dear, price: target }, 20, 60)!.p - 0.5) < 0.05);
+  assert.ok(oddsOf(m, { ...dear, price: target }, 20, 60)!.p > p0);
+  // beyond the longest time observed, the answer says it is extended
+  const far = oddsOf(m, x, 140, 60)!;
+  assert.equal(far.extrapolated, true);
+  assert.notEqual(far.confidence, "bonne");
+});
+
+test("chances de vente : pièces à risque, prévision de stock par type et taille", () => {
+  const items = sim();
+  const m = fitOdds(oddsRows(items), items, NOW)!;
+  const live = liveOdds(m, items, NOW);
+  assert.equal(live.length, items.filter((i) => i.status === "listed").length);
+  // the coats (slowest type) fill the bottom of the list, the dearest first
+  const worst = [...live].sort((a, b) => a.p60.p - b.p60.p).slice(0, 10);
+  assert.ok(worst.filter((x) => x.family === "manteau").length >= 7, worst.map((x) => x.family).join());
+  const lines = stockForecast(live, items, NOW);
+  const hl = lines.find((l) => l.key === "harris|L")!;
+  const liveHL = live.filter((x) => x.family === "harris" && x.size === "L");
+  assert.equal(hl.online, liveHL.length);
+  assert.ok(Math.abs(hl.expected30 - liveHL.reduce((s, x) => s + x.p30.p, 0)) < 0.06);
+  const sold90 = items.filter((i) => i.family === "harris" && i.size === "L" && i.isSold && NOW - Date.parse(i.soldAt!) <= 90 * 86_400_000).length;
+  assert.ok(Math.abs(hl.pace30 - sold90 / 3) < 0.06);
+  assert.equal(hl.toBuy, Math.max(0, Math.round((sold90 / 3 / 30) * 60 - hl.online - hl.waiting)));
+});
+
+test("chances de vente : contrôle de fiabilité sur les 14 derniers jours, rien sans assez de données", () => {
+  const items = sim(900, 11);
+  const cal = calibrate(oddsRows(items), items, NOW, 14)!;
+  assert.ok(cal.n >= 30);
+  assert.ok(Math.abs(cal.predicted - cal.observed) / cal.observed < 0.2, `${cal.predicted} prévues, ${cal.observed} vendues`);
+  assert.ok(cal.brier! < 0.25);
+  // a pace that holds needs (almost) no correction; a slowdown is followed
+  assert.ok(Math.abs(paceFactor(cal) - 1) < 0.2);
+  assert.equal(paceFactor({ ...cal, predicted: 58, observed: 35 }), 40 / 63);
+  assert.equal(paceFactor({ ...cal, predicted: 0, observed: 100 }), 2);
+  assert.equal(paceFactor(null), 1);
+  const m = fitOdds(oddsRows(items), items, NOW)!;
+  const x = { family: "harris" as const, size: null, condition: null, price: 4000, cold: true };
+  const before = oddsOf(m, x, 0, 14)!.p;
+  m.pace = 0.5;
+  assert.ok(Math.abs(oddsOf(m, x, 0, 14)!.p - (1 - (1 - before) ** 0.5)) < 1e-9);
+  const few = sim(20, 3);
+  assert.equal(calibrate(oddsRows(few), few, NOW), null);
+  assert.equal(fitOdds([], few, NOW), null);
+  // a piece sold before its listing date or never listed is left out
+  const odd = enrich([item({ listedAt: daysAgo(5), soldAt: daysAgo(6) }), item({ status: "measured", isSold: false, soldAt: null, listedAt: null })]);
+  assert.equal(oddsRows(odd).length, 0);
 });
 
 console.log(`\n${passed} tests passés`);

@@ -11,6 +11,7 @@ import { ItemEditor } from "./item-editor";
 import { ItemActions, RestoreItem } from "./item-actions";
 import { Gallery } from "./gallery";
 import { QuickFields } from "./quick-fields";
+import { SellOddsCard } from "./sell-odds-card";
 
 const NEXT_STATION: Partial<Record<ItemStatus, { href: string; label: string }>> = {
   received: { href: "/postes/reception", label: "Trier" },
@@ -109,6 +110,7 @@ export default async function ItemPage({ params }: { params: Promise<{ sku: stri
               editable={!it.deleted_at && !sold} />
             {!it.deleted_at && !sold && <p className="mt-2 text-xs text-muted">Cliquez sur une valeur pour la modifier. Chaque changement peut être annulé.</p>}
           </Card>
+          {ctx.isManager && !it.deleted_at && !sold && <Card title="Chances de vente"><SellOddsCard itemId={it.id} /></Card>}
           {!it.deleted_at && !sold && <Card title="Actions"><ItemActions item={it} isManager={ctx.isManager} /></Card>}
           {ctx.isManager && (
             <Card title="Rentabilité">

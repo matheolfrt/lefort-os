@@ -15,6 +15,8 @@ import {
 export interface KpiItem {
   id: string; sku: string; status: ItemStatus;
   title: string | null; brand: string | null; category: string | null; sizeLabel: string | null;
+  /** condition code (very_good, good…), when recorded */
+  condition?: string | null;
   listPrice: number | null;
   receivedAt: string | null; listedAt: string | null; soldAt: string | null;
   isSold: boolean; revenue: number; profit: number; cost: number;
